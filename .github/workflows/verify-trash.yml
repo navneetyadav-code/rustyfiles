@@ -1,0 +1,14 @@
+name: Verify trash fix on Linux
+
+on:
+  push:
+    branches: [verify/trash-linux-test]
+
+jobs:
+  trash-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test rf-core trash on Linux
+        run: cargo test -p rf-core freedesktop_trash -- --nocapture
