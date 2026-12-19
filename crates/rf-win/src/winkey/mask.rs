@@ -3,11 +3,12 @@
 //! WHY. Windows opens its Start menu (and lights up a program's menu bar) when the Windows key or Alt goes down and comes up with no
 //! other key between. When the layer takes a tap of the Windows key for its own Start, or lets go of Alt after Alt+Tab, it puts one
 //! harmless key between the press and the release - virtual key 0xE8, which no keyboard has and no program uses - so that the
-//! system sees "something happened in between" and keeps Windows' own Start shut. (AutoHotkey does the same; its documentation
-//! recommends the same key.) Down and up go in one `SendInput` call, so nothing else can slip between them.
+//! system sees "something happened in between" and keeps Windows' own Start shut. (AutoHotkey does the same, with an undefined
+//! virtual key of its own.) Down and up go in one `SendInput` call, so nothing else can slip between them.
 //!
-//! It is sent from inside the hook callback, before the release is let through: the system has not yet committed the release being
-//! processed, so the mask lands before it. Whether that holds on this Windows build is the first thing the live test looks at.
+//! For a Windows-key tap it is sent from inside the hook callback of the PRESS (issue 4106): the injected events queue behind
+//! that press, so they land between press and release, which is where they have to be. Sent on the release instead, they queue
+//! behind the release and Windows' own Start can open first. (AutoHotkey's documented pattern masks on the press the same way.)
 //! The event comes back through the hook flagged as injected, which every part of the layer ignores. `dwExtraInfo` carries a tag
 //! as well, for anybody who wants to tell it from other injected keys.
 //!

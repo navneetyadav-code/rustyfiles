@@ -37,8 +37,8 @@
 
 use std::sync::Arc;
 
-use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
-use super::mask::MaskSender;
+use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome, is_win};
+use super::mask::{MASK_VK, MaskSender};
 use super::queue::{ClipKey, Posted};
 use super::service::KeyProbe;
 use super::shared::{Shared, Tracked};
@@ -79,8 +79,11 @@ pub struct KeyLayer {
     remote_keys: [Option<bool>; 2],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
     combo_down: [bool; 23],
-    /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
+    /// The mask key was sent for the current Windows-key hold: on its press (issue 4106), or because a chord of ours took a key.
     combo_masked: bool,
+    /// Mask-key events of ours still to come back through the hook: they are not another program's dummy key, so they must not
+    /// spoil the tap the press mask was sent for.
+    mask_echoes: u8,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
     clip_down: [bool; 9],
     /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
@@ -104,6 +107,7 @@ impl KeyLayer {
             remote_keys: [None; 2],
             combo_down: [false; 23],
             combo_masked: false,
+            mask_echoes: 0,
             clip_down: [false; 9],
             task_manager_down: false,
             probe: None,
@@ -217,6 +221,12 @@ impl KeyLayer {
             }
         }
 
+        // our own mask key coming back: it passes, and it is not fed to the machine (a dummy key from another program still is)
+        if k.injected() && k.vk == u32::from(MASK_VK) && self.mask_echoes > 0 {
+            self.mask_echoes -= 1;
+            return false;
+        }
+
         // ---- the Windows key
         let mut taken = false;
         // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
@@ -242,12 +252,19 @@ impl KeyLayer {
             }
             let alt = k.flags & LLKHF_ALTDOWN != 0;
             let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
+            // The mask goes in on the PRESS of a Windows key that could still end as a tap (issue 4106): sent on the release, it
+            // queues behind that release and Windows' own Start can open first; sent now, it lands between press and release.
+            let press_mask = win_key && k.down && !k.injected() && is_win(k.vk) && !self.win.any_down() && !modifier_held;
             // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
             let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
             match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, shell_combos) {
                 WinOutcome::Tap if win_key => {
-                    // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
-                    self.send_mask(log_only);
+                    // the press was masked already; this is only the fallback for a hold whose press was not (in log-only mode
+                    // nothing is sent either way)
+                    if !self.combo_masked {
+                        self.combo_masked = true;
+                        self.send_mask(log_only);
+                    }
                     self.shared.post(Posted::StartTap);
                 }
                 WinOutcome::Combo(c)
@@ -269,6 +286,10 @@ impl KeyLayer {
                     taken = true;
                 }
                 _ => {}
+            }
+            if press_mask && !self.combo_masked {
+                self.combo_masked = true;
+                self.send_mask(log_only);
             }
             if !self.win.any_down() {
                 self.combo_masked = false;
@@ -419,8 +440,14 @@ impl KeyLayer {
         self.shared.post(Posted::Chord { effect, seq: self.seq });
     }
 
-    fn send_mask(&self, log_only: bool) {
-        if !log_only && !self.mask.send() {
+    fn send_mask(&mut self, log_only: bool) {
+        if log_only {
+            return;
+        }
+        if self.mask.send() {
+            // its down and up come back through the hook, flagged as injected
+            self.mask_echoes = self.mask_echoes.saturating_add(2);
+        } else {
             self.shared.note_mask_failed();
         }
     }
@@ -559,10 +586,24 @@ mod tests {
     fn a_clean_tap_of_the_windows_key_sends_the_mask_once_posts_one_start_toggle_and_lets_both_events_pass() {
         let mut r = rig();
         assert!(!r.win_down(VK_LWIN), "the press is never swallowed");
-        assert_eq!(r.mask.sent(), 0, "nothing is sent on the press");
+        assert_eq!(r.mask.sent(), 1, "the mask goes in on the press, so it lands between press and release (issue 4106)");
         assert!(!r.win_up(VK_LWIN), "the release passes");
-        assert_eq!(r.mask.sent(), 1, "the mask went in during the release's callback, before the release was let through");
+        assert_eq!(r.mask.sent(), 1, "and no second mask on the release");
         assert_eq!(r.posted(), vec![Posted::StartTap]);
+    }
+
+    #[test]
+    fn the_press_masks_own_echo_does_not_spoil_the_tap() {
+        // the mask sent on the press comes back through the hook while the key is still down (issue 4106): it is ours, so the
+        // hold is still a clean tap; another program's dummy key in the same place still spoils it (issues 2308, 2604)
+        let mut r = rig();
+        r.win_down(VK_LWIN);
+        assert_eq!(r.mask.sent(), 1);
+        assert!(!r.feed.push_raw(u32::from(MASK_VK), 0, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(u32::from(MASK_VK), 0, LLKHF_INJECTED, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+        assert_eq!(r.mask.sent(), 1);
     }
 
     #[test]
@@ -591,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn win_plus_anything_is_never_touched_nothing_swallowed_nothing_sent_nothing_posted() {
+    fn win_plus_anything_is_never_touched_nothing_swallowed_nothing_posted() {
         let mut r = rig();
         for letter in [A, 0x45 /* E */, 0x44 /* D */, 0x4C /* L */, 0x09 /* Tab */, 0x31 /* 1 */] {
             assert!(!r.win_down(VK_LWIN));
@@ -599,7 +640,8 @@ mod tests {
             assert!(!r.feed.push_raw(letter, 0x1E, 0, false));
             assert!(!r.win_up(VK_LWIN));
         }
-        assert_eq!(r.mask.sent(), 0);
+        // one mask per hold, sent on the press before it is known whether the hold ends as a tap or a chord (issue 4106)
+        assert_eq!(r.mask.sent(), 6);
         assert_eq!(r.posted(), vec![]);
     }
 
@@ -1015,7 +1057,7 @@ mod tests {
         r.shared.beat(false); // the interface is back
         r.win_down(VK_LWIN); // auto-repeat
         assert!(!r.win_up(VK_LWIN));
-        assert_eq!(r.mask.sent(), 0, "no mask: Windows' own Start is not ours to touch for a chord");
+        assert_eq!(r.mask.sent(), 1, "the press was masked before the layer stood down (issue 4106)");
         assert_eq!(r.posted(), vec![]);
         // and the layer is usable at once
         r.win_down(VK_LWIN);
@@ -1132,7 +1174,7 @@ mod tests {
                 } else {
                     assert!(r.posted().is_empty());
                 }
-                assert_eq!(r.mask.sent(), u32::from(shell));
+                assert_eq!(r.mask.sent(), 1, "the press mask, shell or not (issue 4106)");
             }
         }
     }
@@ -1300,14 +1342,14 @@ mod tests {
     }
 
     #[test]
-    fn with_the_chords_not_ours_every_key_passes_and_nothing_is_masked() {
+    fn with_the_chords_not_ours_every_key_passes() {
         // the setting for the chords is off (an Explorer shell answers them itself)
         let mut r = rig_with(true, false, false);
         r.win_down(VK_LWIN);
         assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, true));
         assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, false));
         r.win_up(VK_LWIN);
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 1, "only the press mask (issue 4106)");
         assert_eq!(r.posted(), vec![]);
         // and with the Windows-key setting off altogether, the chords are not looked at either
         let mut r = rig_with(false, true, false);
@@ -1343,7 +1385,7 @@ mod tests {
         // (a key a program sent while the Windows key is held makes the hold a chord, as it does for Windows' own Start: a hotkey
         // daemon sends one in place of the key it took, issue 2308; it is still not answered as a chord of ours)
         assert!(r.posted().is_empty());
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 4, "one press mask per hold (issue 4106)");
     }
 
     #[test]
@@ -1411,7 +1453,7 @@ mod tests {
         probe.set(VK_LWIN, false); // released where the hook could not see it
         assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, true), "a typed e passes");
         assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, false));
-        assert_eq!(r.mask.sent(), 0, "no mask is sent for a chord that never was");
+        assert_eq!(r.mask.sent(), 1, "only the press mask; no chord mask for a chord that never was");
         assert_eq!(r.posted(), vec![], "nothing is opened");
         // the belief was repaired: the hold is over for the layer, and the next tap is a tap
         r.win_down(VK_LWIN);
@@ -1497,13 +1539,13 @@ mod tests {
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
         r.win_up(VK_LWIN);
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 3, "one press mask per hold (issue 4106)");
         assert_eq!(r.posted(), vec![]);
     }
 
     #[test]
     fn beside_explorer_win_shift_s_is_explorers_and_passes() {
-        // the chords are not ours (an Explorer shell answers them itself): no swallow, no mask, no post
+        // the chords are not ours (an Explorer shell answers them itself): no swallow, no post
         let mut r = rig_with(true, false, false);
         r.win_down(VK_LWIN);
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
@@ -1511,7 +1553,7 @@ mod tests {
         assert!(!r.feed.push_raw(KEY_S, SCAN_S, 0, false));
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.win_up(VK_LWIN);
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 1, "only the press mask (issue 4106)");
         assert_eq!(r.posted(), vec![]);
         // and with the Windows-key setting off altogether it is not looked at either
         let mut off = rig_with(false, false, false);
@@ -1558,7 +1600,7 @@ mod tests {
         assert!(!r.feed.push_raw(KEY_S, SCAN_S, LLKHF_INJECTED, true));
         assert!(!r.feed.push_raw(KEY_S, SCAN_S, LLKHF_INJECTED, false));
         assert_eq!(r.posted(), vec![]);
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 1, "only the press mask (issue 4106)");
     }
 
     #[test]
@@ -1584,7 +1626,7 @@ mod tests {
         assert!(!beside.feed.push_raw(VK_I, SCAN_I, 0, false));
         beside.win_up(VK_LWIN);
         assert_eq!(beside.posted(), vec![]);
-        assert_eq!(beside.mask.sent(), 0);
+        assert_eq!(beside.mask.sent(), 1, "only the press mask (issue 4106)");
     }
 
     #[test]
@@ -1632,7 +1674,7 @@ mod tests {
         assert!(!beside.feed.push_raw(VK_R, SCAN_R, 0, false));
         beside.win_up(VK_LWIN);
         assert_eq!(beside.posted(), vec![]);
-        assert_eq!(beside.mask.sent(), 0);
+        assert_eq!(beside.mask.sent(), 1, "only the press mask (issue 4106)");
 
         // A stale Windows-key belief must not swallow a plain typed `r`
         let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
@@ -1849,7 +1891,7 @@ mod tests {
         }
         assert!(!r.win_up(VK_LWIN));
         assert!(r.posted().is_empty());
-        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.mask.sent(), 1, "only the press mask (issue 4106)");
     }
 
     // ---------------------------------------------------------------- the clipboard panel's keys (rule 9)

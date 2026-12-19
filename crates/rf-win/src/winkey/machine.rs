@@ -191,7 +191,7 @@ impl WinMachine {
             // A key another program sends (press or release) while a Windows key is held still makes the hold a chord: a hotkey
             // daemon such as whkd or PowerToys Run swallows the chord's own key and sends a dummy key (0xE8, 0xFF, VK_CONTROL) in
             // its place, the way it tells Windows' Start not to open, so without this the hold looked like a clean tap and our
-            // Start opened too (issues 2308, 2604). Otherwise ignored: our own mask key comes after the release, and the Dock's
+            // Start opened too (issues 2308, 2604). Otherwise ignored: the layer keeps its own mask key's echo out of here, and the Dock's
             // Start button sends the Windows key itself.
             if !is_win(vk) && self.any_down() {
                 self.clean = false;
